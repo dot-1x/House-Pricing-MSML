@@ -117,10 +117,10 @@ jobs:
       - name: Push the commit tag to Docker Hub
         id: image
         env:
-          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME || secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          : "${DOCKERHUB_USERNAME:?Set the Actions variable DOCKERHUB_USERNAME}"
+          : "${DOCKERHUB_USERNAME:?Set the Actions variable or secret DOCKERHUB_USERNAME}"
           : "${DOCKERHUB_TOKEN:?Set the Actions secret DOCKERHUB_TOKEN}"
           image="docker.io/$DOCKERHUB_USERNAME/house-pricing-msml:$GITHUB_SHA"
           export DOCKER_CONFIG="$RUNNER_TEMP/dockerhub-auth"
@@ -159,9 +159,11 @@ jobs:
           python MLProject/verify_serving.py "$published_artifacts/$ARTIFACT_PATH/model" "$endpoint" \
             | tee "$RUNNER_TEMP/prediction-comparison.json"
 
+          artifact_url="$repo_url/tree/$ARTIFACT_COMMIT/$ARTIFACT_PATH"
+          printf 'image=%s\nartifacts=%s\n' "$IMAGE_REF" "$artifact_url" > "$RUNNER_TEMP/model-publication.txt"
           {
             echo '### Model publication'
-            echo "- [MLflow artifacts]($repo_url/tree/$ARTIFACT_COMMIT/$ARTIFACT_PATH)"
+            echo "- [MLflow artifacts]($artifact_url)"
             printf -- '- Image pulled and tested: `%s`\n' "$IMAGE_REF"
             echo '- `/invocations` matched the predictions from the published artifacts.'
           } >> "$GITHUB_STEP_SUMMARY"
@@ -170,5 +172,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: prediction-comparison
-          path: ${{ runner.temp }}/prediction-comparison.json
+          path: |
+            ${{ runner.temp }}/prediction-comparison.json
+            ${{ runner.temp }}/model-publication.txt
           if-no-files-found: error
