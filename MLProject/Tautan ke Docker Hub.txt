@@ -1,0 +1,20 @@
+Docker Hub
+https://hub.docker.com/r/dotcchix/house-pricing-msml/tags?name=b4b63ac87fb0df7e5b4bacc1a4b563d91b7b0e15
+
+Tag commit
+b4b63ac87fb0df7e5b4bacc1a4b563d91b7b0e15
+
+Digest
+sha256:c9644ba9879756dd84fe24e8cb7a689c862880315472a58216ff0a5807d6f7b2
+
+Perintah pull
+docker pull docker.io/dotcchix/house-pricing-msml@sha256:c9644ba9879756dd84fe24e8cb7a689c862880315472a58216ff0a5807d6f7b2
+
+Run GitHub Actions
+https://github.com/dot-1x/House-Pricing-MSML/actions/runs/48717357715
+
+Artefak MLflow di branch artifacts
+https://github.com/dot-1x/House-Pricing-MSML/tree/e6bd7f003ed2c5befcc20ad58665b962bb545573/runs/b4b63ac87fb0df7e5b4bacc1a4b563d91b7b0e15/4c3ab97486c84f4aa7a3ea4830963d07
+
+Verifikasi lokal
+Empat prediksi dari /invocations cocok persis dengan prediksi model yang dimuat dari artefak MLflow. Selisih absolut maksimum 0.
