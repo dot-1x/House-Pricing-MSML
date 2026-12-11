@@ -1,0 +1,174 @@
+name: Train and publish house-pricing model
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - MLProject/**
+      - '!MLProject/Tautan ke Docker Hub.txt'
+      - .github/workflows/train.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: house-pricing-model-publication
+  cancel-in-progress: false
+
+env:
+  MLFLOW_EXPERIMENT_NAME: K3 - Prediksi Harga Rumah
+  MLFLOW_ENABLE_ARTIFACTS_PROGRESS_BAR: 'false'
+  MLFLOW_DISABLE_AGENT_HINT: '1'
+
+jobs:
+  train:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12.14'
+          cache: pip
+          cache-dependency-path: MLProject/requirements.txt
+      - name: Install project dependencies
+        run: |
+          python -m pip install -r MLProject/requirements.txt
+          echo "MLFLOW_TRACKING_URI=sqlite:///$RUNNER_TEMP/house-pricing-tracking.db" >> "$GITHUB_ENV"
+
+      - name: Run the MLflow Project and export the finished run
+        id: tracking
+        run: |
+          mlflow run MLProject --env-manager local --experiment-name "$MLFLOW_EXPERIMENT_NAME"
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          import mlflow.artifacts
+          from mlflow.tracking import MlflowClient
+
+          client = MlflowClient()
+          experiment = client.get_experiment_by_name(os.environ["MLFLOW_EXPERIMENT_NAME"])
+          runs = client.search_runs([experiment.experiment_id])
+          if len(runs) != 1 or runs[0].info.status != "FINISHED":
+              raise RuntimeError("Expected exactly one finished MLflow run in the job's tracking store.")
+
+          run_id = runs[0].info.run_id
+          staging = Path(os.environ["RUNNER_TEMP"]) / "mlflow-artifacts"
+          staging.mkdir()
+          bundle = Path(mlflow.artifacts.download_artifacts(run_id=run_id, dst_path=str(staging)))
+          server = os.environ["GITHUB_SERVER_URL"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          actions_run = os.environ["GITHUB_RUN_ID"]
+          attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          metadata = {
+              "source_commit": os.environ["GITHUB_SHA"],
+              "mlflow_run_id": run_id,
+              "mlflow_status": runs[0].info.status,
+              "actions_run_url": f"{server}/{repo}/actions/runs/{actions_run}/attempts/{attempt}",
+          }
+          (bundle / "run.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"run_id={run_id}", f"bundle={bundle}", sep="\n", file=output)
+          PY
+
+      - name: Publish the run artifacts to the artifacts branch
+        id: artifacts
+        env:
+          RUN_ID: ${{ steps.tracking.outputs.run_id }}
+          BUNDLE: ${{ steps.tracking.outputs.bundle }}
+        run: |
+          artifact_checkout="$RUNNER_TEMP/artifacts-checkout"
+          if git ls-remote --exit-code --heads origin artifacts >/dev/null; then
+            git fetch --no-tags origin refs/heads/artifacts
+            git worktree add --detach "$artifact_checkout" FETCH_HEAD
+          else
+            status=$?
+            if [[ "$status" != 2 ]]; then exit "$status"; fi
+            git worktree add --detach "$artifact_checkout" HEAD
+            git -C "$artifact_checkout" switch --orphan artifacts
+          fi
+
+          artifact_path="runs/$GITHUB_SHA/$RUN_ID"
+          mkdir -p "$artifact_checkout/$artifact_path"
+          cp -R -- "$BUNDLE/." "$artifact_checkout/$artifact_path/"
+          git -C "$artifact_checkout" add -- "$artifact_path"
+          git -C "$artifact_checkout" \
+            -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Publish artifacts for MLflow run $RUN_ID"
+          artifact_commit="$(git -C "$artifact_checkout" rev-parse HEAD)"
+          git push origin "$artifact_commit:refs/heads/artifacts"
+          {
+            echo "path=$artifact_path"
+            echo "commit=$artifact_commit"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build the Docker image from the tracked model
+        env:
+          RUN_ID: ${{ steps.tracking.outputs.run_id }}
+        run: |
+          mlflow models build-docker --model-uri "runs:/$RUN_ID/model" \
+            --name "house-pricing-msml:$GITHUB_SHA" --env-manager local
+
+      - name: Push the commit tag to Docker Hub
+        id: image
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          : "${DOCKERHUB_USERNAME:?Set the Actions variable DOCKERHUB_USERNAME}"
+          : "${DOCKERHUB_TOKEN:?Set the Actions secret DOCKERHUB_TOKEN}"
+          image="docker.io/$DOCKERHUB_USERNAME/house-pricing-msml:$GITHUB_SHA"
+          export DOCKER_CONFIG="$RUNNER_TEMP/dockerhub-auth"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          trap 'docker logout >/dev/null' EXIT
+          printf '%s\n' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+          docker tag "house-pricing-msml:$GITHUB_SHA" "$image"
+          docker push "$image"
+          digest="$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')"
+          [[ "$digest" =~ ^sha256:[[:xdigit:]]{64}$ ]]
+          echo "ref=${image%:*}@$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Compare the published model with the public image
+        env:
+          ARTIFACT_COMMIT: ${{ steps.artifacts.outputs.commit }}
+          ARTIFACT_PATH: ${{ steps.artifacts.outputs.path }}
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+        run: |
+          echo "Pulling $IMAGE_REF"
+          export DOCKER_CONFIG="$RUNNER_TEMP/dockerhub-public"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          docker pull "$IMAGE_REF"
+          repo_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          published_artifacts="$RUNNER_TEMP/published-artifacts"
+          git clone --quiet --depth=1 --branch artifacts --single-branch "$repo_url.git" "$published_artifacts"
+          [[ "$(git -C "$published_artifacts" rev-parse HEAD)" == "$ARTIFACT_COMMIT" ]]
+
+          container="$(docker run -d --publish 127.0.0.1::8080 "$IMAGE_REF")"
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          endpoint="http://$(docker port "$container" 8080/tcp)"
+          if ! curl --fail --silent --show-error --retry 30 --retry-all-errors --retry-delay 1 \
+            --max-time 3 "$endpoint/ping" >/dev/null; then
+            docker logs "$container" >&2
+            exit 1
+          fi
+          python MLProject/verify_serving.py "$published_artifacts/$ARTIFACT_PATH/model" "$endpoint" \
+            | tee "$RUNNER_TEMP/prediction-comparison.json"
+
+          {
+            echo '### Model publication'
+            echo "- [MLflow artifacts]($repo_url/tree/$ARTIFACT_COMMIT/$ARTIFACT_PATH)"
+            printf -- '- Image pulled and tested: `%s`\n' "$IMAGE_REF"
+            echo '- `/invocations` matched the predictions from the published artifacts.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the prediction comparison
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prediction-comparison
+          path: ${{ runner.temp }}/prediction-comparison.json
+          if-no-files-found: error
